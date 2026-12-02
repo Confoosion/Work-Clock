@@ -289,7 +289,9 @@
       watchActive: (key, cb) => watch(() => cb(LS.get("wc.active." + key, null), true)),
       saveActive: async (key, v) => { LS.set("wc.active." + key, v); emit(); },
       clearActive: async (key) => { LS.del("wc.active." + key); emit(); },
-      addSession: async (s) => { const all = LS.get("wc.sessions", []); all.push({ id: uid(), ...s }); LS.set("wc.sessions", all); emit(); },
+      putSession: async (id, s) => { const all = LS.get("wc.sessions", []); if (!all.some((x) => x.id === id)) { all.push({ id, ...s }); LS.set("wc.sessions", all); } emit(); },
+      getActive: async (key) => LS.get("wc.active." + key, null),
+      touchActive: async (key, patch) => { const a = LS.get("wc.active." + key, null); if (a) { LS.set("wc.active." + key, { ...a, ...patch }); emit(); } },
       watchSessions: (cb) => watch(() => cb(LS.get("wc.sessions", []), true)),
       watchAllActive: (cb) => watch(() => {
         const out = [];
@@ -302,13 +304,15 @@
   }
   const FB = "https://www.gstatic.com/firebasejs/10.14.1/";
   function firestoreStore(fs, db) {
-    const { doc, collection, query, orderBy, limit, onSnapshot, setDoc, deleteDoc, addDoc } = fs;
+    const { doc, collection, query, orderBy, limit, onSnapshot, setDoc, deleteDoc, getDoc, updateDoc } = fs;
     return {
       kind: "db",
       watchActive: (key, cb, err) => onSnapshot(doc(db, "active", key), (s) => cb(s.exists() ? s.data() : null, !s.metadata.fromCache), err),
       saveActive: (key, v) => setDoc(doc(db, "active", key), v),
       clearActive: (key) => deleteDoc(doc(db, "active", key)),
-      addSession: (s) => addDoc(collection(db, "sessions"), s),
+      putSession: (id, s) => setDoc(doc(db, "sessions", id), s),
+      getActive: async (key) => { const s = await getDoc(doc(db, "active", key)); return s.exists() ? s.data() : null; },
+      touchActive: (key, patch) => updateDoc(doc(db, "active", key), patch),
       watchSessions: (cb, err) => onSnapshot(query(collection(db, "sessions"), orderBy("start", "desc"), limit(1000)),
         (q) => cb(q.docs.map((d) => ({ id: d.id, ...d.data() })), !q.metadata.fromCache), err),
       watchAllActive: (cb, err) => onSnapshot(collection(db, "active"),
@@ -381,12 +385,15 @@
       sessions = list; if (confirmed || list.length) sessionsReady = true; settle(); render();
     }, onErr));
 
-    unsubs.push(store.watchAllActive((list) => { team = list; renderTeam(); renderLog(); renderTime(); }, onErr));
+    unsubs.push(store.watchAllActive((list) => { team = list; renderTeam(); renderLog(); renderTime(); sweep(); }, onErr));
 
     clearInterval(tick);
     let n = 0;
+    setTimeout(heartbeat, 2000);
     tick = setInterval(() => {
       renderTime();
+      if (n % 120 === 0) sweep();                 // every 30 s
+      if (n % 240 === 0 && n > 0) heartbeat();    // every 60 s
       if (++n % 20 === 0) { // every 5 s
         if (sorts.team === "longest" || sorts.team === "shortest") renderTeam();
         if (sorts.log === "longest" || sorts.log === "shortest") renderLog();
@@ -423,10 +430,10 @@
     if (!active) {
       const title = $("#title").value.trim();
       if (!title) { openNameDialog(); return; }
-      saveActive({ name: me.name, title, sessionStart: now, accMs: 0, runningSince: now, pausedAt: null });
+      saveActive({ name: me.name, title, sessionStart: now, accMs: 0, runningSince: now, pausedAt: null, lastSeen: now });
     }
-    else if (active.runningSince) saveActive({ ...active, accMs: active.accMs + (now - active.runningSince), runningSince: null, pausedAt: now });
-    else saveActive({ ...active, runningSince: now, pausedAt: null });
+    else if (active.runningSince) saveActive({ ...active, accMs: active.accMs + (now - active.runningSince), runningSince: null, pausedAt: now, lastSeen: now });
+    else saveActive({ ...active, runningSince: now, pausedAt: null, lastSeen: now });
   }
 
   function openNameDialog() {
@@ -445,19 +452,59 @@
     if (!active || busy) return;
     const t = $("#title").value.trim();
     if (!t) { $("#title").value = active.title || ""; return; }
-    if (t !== active.title) await saveActive({ ...active, title: t });
+    if (t !== active.title) await saveActive({ ...active, title: t, lastSeen: Date.now() });
+  }
+
+  /* ---------- auto-stop when a page goes quiet ----------
+     While a clock is going, its page checks in every minute. If a clock hasn't
+     checked in for 5 minutes (tab closed, computer off or asleep), whichever
+     page notices first logs the session up to the last check-in and clears it. */
+  const HEARTBEAT_MS = 60 * 1000, STALE_MS = 5 * 60 * 1000;
+  const lastSeenOf = (a) => a.lastSeen || a.runningSince || a.pausedAt || a.sessionStart;
+  const isStale = (a, now = Date.now()) => now - lastSeenOf(a) > STALE_MS;
+  const sessionId = (key, a) => key + "_" + a.sessionStart; // same id from every page, so a session is only logged once
+
+  function sessionFromActive(key, a, auto) {
+    const end = a.runningSince ? lastSeenOf(a) : (a.pausedAt || lastSeenOf(a));
+    const worked = (a.accMs || 0) + (a.runningSince ? Math.max(0, end - a.runningSince) : 0);
+    return {
+      user: key, name: String(a.name || key.replace(/^u_/, "")), title: String(a.title || ""), date: dayKey(a.sessionStart),
+      start: a.sessionStart, end, workedMs: worked, breakMs: Math.max(0, end - a.sessionStart - worked), autoStopped: !!auto,
+    };
+  }
+
+  const finalizing = new Set();
+  async function finalize(key, a, auto) {
+    const id = sessionId(key, a);
+    if (finalizing.has(id)) return;
+    finalizing.add(id);
+    try {
+      try { await store.putSession(id, sessionFromActive(key, a, auto)); }
+      catch (e) { if (!(e && e.code === "permission-denied")) throw e; } // another page already logged it
+      // Only clear the clock if it's still this same session (they may have started a new one).
+      const cur = auto ? await store.getActive(key) : a;
+      if (cur && cur.sessionStart === a.sessionStart) await store.clearActive(key);
+    } finally { finalizing.delete(id); }
+  }
+
+  function sweep() {
+    if (!me || !store || !team) return;
+    const now = Date.now();
+    team.forEach((t) => {
+      if (t && typeof t.sessionStart === "number" && isStale(t, now)) finalize(t.key, t, true).catch(() => {});
+    });
+  }
+
+  async function heartbeat() {
+    if (!me || !active || busy) return;
+    if (isStale(active)) { sweep(); return; } // this page was asleep too long; let the session close
+    try { await store.touchActive(me.key, { lastSeen: Date.now() }); } catch {}
   }
 
   async function onStop() {
     if (busy || !active || active.runningSince) return;
-    const end = active.pausedAt || Date.now();
-    const s = {
-      user: me.key, name: me.name, title: String(active.title || ""), date: dayKey(active.sessionStart),
-      start: active.sessionStart, end, workedMs: active.accMs,
-      breakMs: Math.max(0, end - active.sessionStart - active.accMs),
-    };
     busy = true; render(); appErr("");
-    try { await store.addSession(s); await store.clearActive(me.key); active = null; $("#title").value = ""; }
+    try { await finalize(me.key, active, false); active = null; $("#title").value = ""; }
     catch (e) { appErr(errMsg(e)); }
     finally { busy = false; render(); }
   }
@@ -616,7 +663,7 @@
     const day = withDate ? `${dayLabel(e.date).split(" · ")[0]} · ` : "";
     const detail = e.live
       ? `${day}Started ${timeFmt(e.start)} · ${e.paused ? (mine ? "not logged yet, press Stop Working" : "clock stopped, not logged yet") : "clock is running"}`
-      : `${day}${timeFmt(e.start)} – ${timeFmt(e.end)}${e.breakMs >= 60000 ? ` · ${durFmt(e.breakMs)} on break` : ""}`;
+      : `${day}${timeFmt(e.start)} – ${timeFmt(e.end)}${e.breakMs >= 60000 ? ` · ${durFmt(e.breakMs)} on break` : ""}${e.autoStopped ? " · auto-stopped (site was closed)" : ""}`;
     const dur = e.live ? `<span class="dur" data-team="${esc(e.user)}">${clockFmt(entryMs(e))}</span>`
       : `<span class="dur">${clockFmt(e.workedMs)}</span>`;
     const liveCls = e.live ? ` live${e.paused ? " paused" : ""}` : "";
@@ -669,6 +716,8 @@
     document.documentElement.setAttribute("data-theme", next); LS.set("wc.theme", next); paintThemeBtn();
   });
   paintThemeBtn();
+
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { sweep(); heartbeat(); } });
 
   window.addEventListener("storage", (e) => { if (store && store.refresh && e.key && e.key.startsWith("wc.")) store.refresh(); });
 
